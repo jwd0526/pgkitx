@@ -32,11 +32,17 @@ func NewPool(ctx context.Context, config *Config) (*Pool, error) {
 		return nil, ErrNilConfig
 	}
 
-	// Create pgxpool config from connection string
-	pgxConfig, err := pgxpool.ParseConfig(config.ConnectionString())
+	// Build a credential-free DSN so credentials are never embedded in a string
+	// that pgx may include in error messages or logs.
+	pgxConfig, err := pgxpool.ParseConfig(fmt.Sprintf("postgres://%s:%d/%s?sslmode=%s",
+		config.Host, config.Port, config.Database, config.SSLMode))
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrPoolConfigParse, err)
 	}
+
+	// Set credentials directly on the struct after parsing.
+	pgxConfig.ConnConfig.User = config.Username
+	pgxConfig.ConnConfig.Password = config.Password
 
 	// Set pool configuration (max connections, timeouts, etc.)
 	pgxConfig.MaxConns = config.MaxConns
@@ -65,8 +71,8 @@ func NewPool(ctx context.Context, config *Config) (*Pool, error) {
 			metrics.IncrementFailedConnections()
 		}
 		if i < config.MaxRetries { // Don't sleep after last attempt
-			log.Printf("Connection attempt %d failed: %v. Retrying in %v...\n",
-				i+1, err, config.RetryInterval)
+			log.Printf("Connection attempt %d failed. Retrying in %v...\n",
+				i+1, config.RetryInterval)
 			time.Sleep(config.RetryInterval)
 		} else {
 			break
