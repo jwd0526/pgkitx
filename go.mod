@@ -1,6 +1,6 @@
 module github.com/jwd0526/pgkitx
 
-go 1.26.3
+go 1.23.0
 
 require github.com/jackc/pgx/v5 v5.7.5
 
