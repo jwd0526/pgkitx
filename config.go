@@ -15,6 +15,7 @@ var (
 	ErrDatabaseURLRequired  = fmt.Errorf("DATABASE_URL environment variable is required")
 	ErrInvalidDatabaseURL   = fmt.Errorf("failed to parse DATABASE_URL")
 	ErrInvalidPort          = fmt.Errorf("invalid port number")
+	ErrHostRequired         = fmt.Errorf("host is required in DATABASE_URL")
 	ErrDatabaseNameRequired = fmt.Errorf("database name is required in URL")
 	ErrPasswordRequired     = fmt.Errorf("password is required in DATABASE_URL")
 )
@@ -38,8 +39,8 @@ type Config struct {
 }
 
 // LoadConfigFromEnv builds a Config from the DATABASE_URL environment variable (postgres://user:password@host:port/dbname?sslmode=...).
-// The URL must include a port and a password, and the host must be a name or an IPv4 address. Pool settings get defaults you can change on
-// the result. An sslmode in the URL is kept; without one the connection uses pgx's default, prefer, which uses TLS when the server offers it but
+// The URL must include a host, a database name and a password; the port defaults to 5432, and an IPv6 host goes in brackets. Pool settings
+// get defaults you can change on the result. An sslmode in the URL is kept; without one the connection uses pgx's default, prefer, which uses TLS when the server offers it but
 // does not check who it is talking to. Put sslmode=verify-full in the URL for anything that crosses a network you do not control.
 func LoadConfigFromEnv() (*Config, error) {
 	// Get database URL from environment
@@ -54,16 +55,17 @@ func LoadConfigFromEnv() (*Config, error) {
 		return nil, fmt.Errorf("%w: %v", ErrInvalidDatabaseURL, err)
 	}
 
-	// Parse host and port from URL.Host
-	host, portStr, err := net.SplitHostPort(u.Host)
-	if err != nil {
-		return nil, fmt.Errorf("failed to split host:port: %w", err)
+	// The host (an IPv6 address comes without its brackets) and the port, which is 5432 when the URL has none
+	host := u.Hostname()
+	if host == "" {
+		return nil, ErrHostRequired
 	}
-
-	// Convert port from string to integer
-	portInt, err := strconv.Atoi(portStr)
-	if err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrInvalidPort, err)
+	portInt := 5432
+	if portStr := u.Port(); portStr != "" {
+		portInt, err = strconv.Atoi(portStr)
+		if err != nil || portInt < 1 || portInt > 65535 {
+			return nil, fmt.Errorf("%w: %q", ErrInvalidPort, portStr)
+		}
 	}
 
 	// Parse database name from URL path

@@ -86,10 +86,51 @@ func TestLoadConfigFromEnvRejectsWhatItCannotUse(t *testing.T) {
 	}
 }
 
-// The port is required today: there is no default of 5432. This pins that, so changing it is a decision and not an accident.
-func TestAURLWithoutAPortIsRejected(t *testing.T) {
-	if cfg, err := load(t, "postgres://u:p@localhost/db", ""); err == nil {
-		t.Errorf("accepted a URL with no port: %+v", cfg)
+func TestThePortDefaultsTo5432(t *testing.T) {
+	for rawURL, wantHost := range map[string]string{
+		"postgres://u:p@localhost/db":        "localhost",
+		"postgres://u:p@localhost:/db":       "localhost", // a colon and nothing after it
+		"postgres://u:p@10.0.0.7/db":         "10.0.0.7",
+		"postgres://u:p@[::1]/db":            "::1",
+		"postgres://u:p@db.internal:5432/db": "db.internal",
+	} {
+		cfg, err := load(t, rawURL, "")
+		if err != nil {
+			t.Errorf("%s: %v", rawURL, err)
+			continue
+		}
+		if cfg.Port != 5432 || cfg.Host != wantHost {
+			t.Errorf("%s: host %q port %d, want %q 5432", rawURL, cfg.Host, cfg.Port, wantHost)
+		}
+	}
+}
+
+func TestAnIPv6HostAndPortAreSplitCorrectly(t *testing.T) {
+	cfg, err := load(t, "postgres://u:p@[2001:db8::5]:6432/db", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Host != "2001:db8::5" || cfg.Port != 6432 {
+		t.Errorf("host %q port %d", cfg.Host, cfg.Port)
+	}
+}
+
+func TestAMissingHostOrAnImpossiblePortIsRejected(t *testing.T) {
+	for name, tc := range map[string]struct {
+		url  string
+		want error
+	}{
+		"no host":          {"postgres://u:p@/db", ErrHostRequired},
+		"only a port":      {"postgres://u:p@:5432/db", ErrHostRequired},
+		"port zero":        {"postgres://u:p@localhost:0/db", ErrInvalidPort},
+		"port too large":   {"postgres://u:p@localhost:65536/db", ErrInvalidPort},
+		"port way too big": {"postgres://u:p@localhost:99999999999999999999/db", ErrInvalidPort},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if cfg, err := load(t, tc.url, ""); !errors.Is(err, tc.want) || cfg != nil {
+				t.Errorf("got %+v, %v; want %v", cfg, err, tc.want)
+			}
+		})
 	}
 }
 
