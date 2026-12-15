@@ -99,6 +99,46 @@ func TestConnectionStringHasTheCredentials(t *testing.T) {
 	}
 }
 
+// A password is stored decoded, so building the address has to encode it again. This is the round trip a real URL takes.
+func TestConnectionStringEscapesWhatNeedsEscaping(t *testing.T) {
+	original := &Config{Username: "a b@c", Password: "p@ss:w/rd?#%", Host: "db.internal", Port: 6432, Database: "my db", SSLMode: "require"}
+	cfg, err := load(t, original.ConnectionString(), "")
+	if err != nil {
+		t.Fatalf("%q does not load: %v", original.ConnectionString(), err)
+	}
+	if cfg.Username != original.Username || cfg.Password != original.Password || cfg.Host != original.Host || cfg.Port != original.Port ||
+		cfg.Database != original.Database || cfg.SSLMode != original.SSLMode {
+		t.Errorf("round trip changed it:\n got  %+v\n want %+v", cfg, original)
+	}
+}
+
+func TestAnIPv6HostIsPutInBrackets(t *testing.T) {
+	cfg := &Config{Username: "app", Password: "pw", Host: "::1", Port: 5432, Database: "db", SSLMode: "disable"}
+	if got, want := cfg.url(false), "postgres://[::1]:5432/db?sslmode=disable"; got != want {
+		t.Errorf("got %q, want %q", got, want)
+	}
+	if got, want := cfg.ConnectionString(), "postgres://app:pw@[::1]:5432/db?sslmode=disable"; got != want {
+		t.Errorf("got %q, want %q", got, want)
+	}
+	pgxConfig, err := cfg.poolConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pgxConfig.ConnConfig.Host != "::1" || pgxConfig.ConnConfig.Port != 5432 {
+		t.Errorf("pgx will connect to %q port %d, want ::1 port 5432", pgxConfig.ConnConfig.Host, pgxConfig.ConnConfig.Port)
+	}
+	if pgxConfig.ConnConfig.User != "app" || pgxConfig.ConnConfig.Password != "pw" {
+		t.Error("the credentials are not on the pgx config")
+	}
+}
+
+func TestThePoolsAddressHasNoCredentials(t *testing.T) {
+	cfg := &Config{Username: "app", Password: "hunter2", Host: "db", Port: 5432, Database: "orders", SSLMode: "disable"}
+	if addr := cfg.url(false); strings.Contains(addr, "hunter2") || strings.Contains(addr, "app@") {
+		t.Errorf("the address pgx parses carries credentials: %s", addr)
+	}
+}
+
 func TestErrorsNameTheirCause(t *testing.T) {
 	_, err := load(t, "postgres://u:p%zz@localhost:5432/db", "")
 	if err == nil || !strings.Contains(err.Error(), "failed to parse DATABASE_URL") {

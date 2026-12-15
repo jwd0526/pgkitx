@@ -111,8 +111,22 @@ func LoadConfigFromEnv() (*Config, error) {
 	return &config, nil
 }
 
-// ConnectionString returns the connection string for pgx
+// ConnectionString returns the postgres:// address for c, with the username and password in it (so keep it out of logs). Anything that needs
+// escaping is escaped, and an IPv6 host is put in brackets.
 func (c *Config) ConnectionString() string {
-	return fmt.Sprintf("postgres://%s:%s@%s:%d/%s?sslmode=%s",
-		c.Username, c.Password, c.Host, c.Port, c.Database, c.SSLMode)
+	return c.url(true)
+}
+
+// url builds the postgres:// address. NewPool leaves the credentials out, so they are never in a string pgx may put in an error or a log.
+func (c *Config) url(withCredentials bool) string {
+	u := url.URL{
+		Scheme: "postgres",
+		Host:   net.JoinHostPort(c.Host, strconv.Itoa(c.Port)), // adds the brackets an IPv6 address needs
+		Path:   "/" + c.Database,
+	}
+	if withCredentials {
+		u.User = url.UserPassword(c.Username, c.Password)
+	}
+	u.RawQuery = url.Values{"sslmode": {c.SSLMode}}.Encode()
+	return u.String()
 }

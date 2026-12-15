@@ -25,6 +25,23 @@ type Pool struct {
 	metrics *Metrics
 }
 
+// poolConfig is what NewPool hands to pgxpool: parsed from an address without credentials (so they cannot end up in a pgx error or log
+// line), then given the credentials and the pool settings directly on the struct.
+func (c *Config) poolConfig() (*pgxpool.Config, error) {
+	pgxConfig, err := pgxpool.ParseConfig(c.url(false))
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrPoolConfigParse, err)
+	}
+	pgxConfig.ConnConfig.User = c.Username
+	pgxConfig.ConnConfig.Password = c.Password
+	pgxConfig.MaxConns = c.MaxConns
+	pgxConfig.MinConns = c.MinConns
+	pgxConfig.MaxConnLifetime = c.MaxConnLifetime
+	pgxConfig.MaxConnIdleTime = c.MaxConnIdleTime
+	pgxConfig.ConnConfig.ConnectTimeout = c.ConnectTimeout
+	return pgxConfig, nil
+}
+
 // NewPool creates a new database connection pool
 func NewPool(ctx context.Context, config *Config) (*Pool, error) {
 	// Validate config is not nil
@@ -32,24 +49,10 @@ func NewPool(ctx context.Context, config *Config) (*Pool, error) {
 		return nil, ErrNilConfig
 	}
 
-	// Build a credential-free DSN so credentials are never embedded in a string
-	// that pgx may include in error messages or logs.
-	pgxConfig, err := pgxpool.ParseConfig(fmt.Sprintf("postgres://%s:%d/%s?sslmode=%s",
-		config.Host, config.Port, config.Database, config.SSLMode))
+	pgxConfig, err := config.poolConfig()
 	if err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrPoolConfigParse, err)
+		return nil, err
 	}
-
-	// Set credentials directly on the struct after parsing.
-	pgxConfig.ConnConfig.User = config.Username
-	pgxConfig.ConnConfig.Password = config.Password
-
-	// Set pool configuration (max connections, timeouts, etc.)
-	pgxConfig.MaxConns = config.MaxConns
-	pgxConfig.MinConns = config.MinConns
-	pgxConfig.MaxConnLifetime = config.MaxConnLifetime
-	pgxConfig.MaxConnIdleTime = config.MaxConnIdleTime
-	pgxConfig.ConnConfig.ConnectTimeout = config.ConnectTimeout
 
 	// Initialize metrics before attempting connection
 	metrics := NewMetrics()

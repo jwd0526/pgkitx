@@ -211,6 +211,28 @@ func TestHealthCheckReportsAClosedPoolAsUnhealthy(t *testing.T) {
 	}
 }
 
+func TestNewPoolConnectsThroughAnIPv6Address(t *testing.T) {
+	real := testConfig(t, testDatabaseURL(t))
+	probe, err := net.Listen("tcp", "[::1]:0")
+	if err != nil {
+		t.Skipf("no IPv6 loopback on this machine: %v", err)
+	}
+	port := probe.Addr().(*net.TCPAddr).Port
+	probe.Close()
+	listenAndForward(t, "[::1]", port, net.JoinHostPort(real.Host, strconv.Itoa(real.Port)))
+
+	cfg := testConfig(t, testDatabaseURL(t))
+	cfg.Host, cfg.Port = "::1", port
+	pool, err := NewPool(ctx(t), cfg)
+	if err != nil {
+		t.Fatalf("an IPv6 host did not connect: %v", err)
+	}
+	defer pool.Close()
+	if !pool.IsHealthy(ctx(t)) {
+		t.Error("connected, but not healthy")
+	}
+}
+
 func TestAWrongPasswordFailsWithoutRevealingIt(t *testing.T) {
 	const wrong = "not-the-password-xyz"
 	cfg := testConfig(t, testDatabaseURL(t))
@@ -255,7 +277,7 @@ func TestNewPoolWaitsForADatabaseThatIsNotUpYet(t *testing.T) {
 		t.Fatalf("returned while nothing was listening: %v, %v", r.pool, r.err)
 	default:
 	}
-	listenAndForward(t, port, net.JoinHostPort(real.Host, strconv.Itoa(real.Port))) // ...then "the database comes up"
+	listenAndForward(t, "127.0.0.1", port, net.JoinHostPort(real.Host, strconv.Itoa(real.Port))) // ...then "the database comes up"
 
 	select {
 	case r := <-done:
