@@ -39,22 +39,23 @@ func TestPasswordsAreDecodedFromTheURL(t *testing.T) {
 	}
 }
 
-func TestSSLModeDefaultsFollowTheEnvironment(t *testing.T) {
-	for environment, want := range map[string]string{
-		"": "disable", "dev": "disable", "development": "disable", "DEV": "disable", "Development": "disable",
-		"staging": "prefer", "production": "prefer", "prod": "prefer",
-	} {
+// TLS is not switched off behind the caller's back: with no sslmode in the URL none is set, whatever ENVIRONMENT says, and pgx's default applies.
+func TestWithoutAnSSLModeNoneIsSet(t *testing.T) {
+	for _, environment := range []string{"", "dev", "development", "DEV", "staging", "production"} {
 		cfg, err := load(t, "postgres://u:p@localhost:5432/db", environment)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if cfg.SSLMode != want {
-			t.Errorf("ENVIRONMENT=%q: sslmode %q, want %q", environment, cfg.SSLMode, want)
+		if cfg.SSLMode != "" {
+			t.Errorf("ENVIRONMENT=%q: sslmode %q, want none", environment, cfg.SSLMode)
+		}
+		if strings.Contains(cfg.url(false), "sslmode") || strings.Contains(cfg.ConnectionString(), "sslmode") {
+			t.Errorf("ENVIRONMENT=%q: the address names an sslmode: %s", environment, cfg.url(false))
 		}
 	}
 }
 
-func TestAnSSLModeInTheURLBeatsTheEnvironment(t *testing.T) {
+func TestAnSSLModeInTheURLIsKept(t *testing.T) {
 	cfg, err := load(t, "postgres://u:p@localhost:5432/db?sslmode=verify-full", "development")
 	if err != nil {
 		t.Fatal(err)

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/url"
 	"strconv"
 	"strings"
 	"testing"
@@ -19,6 +20,31 @@ func ctx(t *testing.T) context.Context {
 }
 
 // ---- no database needed: what happens when there is nothing to connect to
+
+// What each sslmode means to pgx. The package must not turn TLS off for a caller who did not ask for that.
+func TestTLSIsTriedUnlessTheURLSaysOtherwise(t *testing.T) {
+	for _, tc := range []struct {
+		sslmode           string
+		wantTLS           bool
+		wantPlainFallback bool
+	}{
+		{"", true, true},         // no sslmode: pgx's default, prefer
+		{"prefer", true, true},   // TLS if the server has it
+		{"require", true, false}, // TLS or nothing
+		{"disable", false, false},
+	} {
+		cfg := &Config{Username: "u", Password: "p", Host: "db", Port: 5432, Database: "d", SSLMode: tc.sslmode, MaxConns: 1}
+		pgxConfig, err := cfg.poolConfig()
+		if err != nil {
+			t.Fatalf("sslmode %q: %v", tc.sslmode, err)
+		}
+		gotTLS := pgxConfig.ConnConfig.TLSConfig != nil
+		fallsBack := len(pgxConfig.ConnConfig.Fallbacks) > 0 && pgxConfig.ConnConfig.Fallbacks[0].TLSConfig == nil
+		if gotTLS != tc.wantTLS || fallsBack != tc.wantPlainFallback {
+			t.Errorf("sslmode %q: TLS=%v plain fallback=%v, want TLS=%v plain fallback=%v", tc.sslmode, gotTLS, fallsBack, tc.wantTLS, tc.wantPlainFallback)
+		}
+	}
+}
 
 func TestNewPoolWithoutAConfigIsAnError(t *testing.T) {
 	if pool, err := NewPool(ctx(t), nil); !errors.Is(err, ErrNilConfig) || pool != nil {
@@ -231,6 +257,27 @@ func TestNewPoolConnectsThroughAnIPv6Address(t *testing.T) {
 	if !pool.IsHealthy(ctx(t)) {
 		t.Error("connected, but not healthy")
 	}
+}
+
+// Leaving sslmode out must still connect to a server that has no TLS (prefer falls back), as it does with any pgx program.
+func TestAURLWithoutAnSSLModeStillConnects(t *testing.T) {
+	u, err := url.Parse(testDatabaseURL(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	q := u.Query()
+	q.Del("sslmode")
+	u.RawQuery = q.Encode()
+
+	cfg := testConfig(t, u.String())
+	if cfg.SSLMode != "" {
+		t.Fatalf("sslmode %q, want none", cfg.SSLMode)
+	}
+	pool, err := NewPool(ctx(t), cfg)
+	if err != nil {
+		t.Fatalf("no sslmode did not connect: %v", err)
+	}
+	pool.Close()
 }
 
 func TestAWrongPasswordFailsWithoutRevealingIt(t *testing.T) {

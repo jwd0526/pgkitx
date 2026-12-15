@@ -34,12 +34,13 @@ type Config struct {
 	QueryTimeout    time.Duration // Not applied yet: put a deadline on the context passed to each query
 	MaxRetries      int           // Maximum number of connection retry attempts
 	RetryInterval   time.Duration // Duration between retry attempts
-	SSLMode         string        // SSL mode (disable, prefer, require)
+	SSLMode         string        // Empty (the URL had no sslmode) leaves it to pgx, whose default is prefer; use verify-full in production
 }
 
 // LoadConfigFromEnv builds a Config from the DATABASE_URL environment variable (postgres://user:password@host:port/dbname?sslmode=...).
 // The URL must include a port and a password, and the host must be a name or an IPv4 address. Pool settings get defaults you can change on
-// the result. Without an sslmode in the URL, it is "disable" when ENVIRONMENT is empty, "dev" or "development", and "prefer" otherwise.
+// the result. An sslmode in the URL is kept; without one the connection uses pgx's default, prefer, which uses TLS when the server offers it but
+// does not check who it is talking to. Put sslmode=verify-full in the URL for anything that crosses a network you do not control.
 func LoadConfigFromEnv() (*Config, error) {
 	// Get database URL from environment
 	dbConnString := os.Getenv("DATABASE_URL")
@@ -78,17 +79,8 @@ func LoadConfigFromEnv() (*Config, error) {
 		return nil, ErrPasswordRequired
 	}
 
-	// Parse SSL mode from URL query parameters
+	// The sslmode is only what the URL says. Without one, pgx applies its own default (prefer), as it does everywhere else.
 	sslMode := u.Query().Get("sslmode")
-	if sslMode == "" {
-		// Set default SSL mode based on environment
-		env := strings.ToLower(os.Getenv("ENVIRONMENT"))
-		if env == "dev" || env == "development" || env == "" {
-			sslMode = "disable"
-		} else {
-			sslMode = "prefer"
-		}
-	}
 
 	// Create configuration with parsed values and reasonable defaults
 	config := Config{
@@ -127,6 +119,8 @@ func (c *Config) url(withCredentials bool) string {
 	if withCredentials {
 		u.User = url.UserPassword(c.Username, c.Password)
 	}
-	u.RawQuery = url.Values{"sslmode": {c.SSLMode}}.Encode()
+	if c.SSLMode != "" {
+		u.RawQuery = url.Values{"sslmode": {c.SSLMode}}.Encode()
+	}
 	return u.String()
 }
