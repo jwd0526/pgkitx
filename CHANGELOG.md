@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-15
+
 ### Added
 - MIT license.
 - Tests for the configuration, the counters, the retry loop, query and health-check counting, and that the password never appears in errors or
