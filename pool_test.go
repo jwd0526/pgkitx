@@ -5,10 +5,13 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/url"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 func ctx(t *testing.T) context.Context {
@@ -19,6 +22,31 @@ func ctx(t *testing.T) context.Context {
 }
 
 // ---- no database needed: what happens when there is nothing to connect to
+
+// What each sslmode means to pgx. The package must not turn TLS off for a caller who did not ask for that.
+func TestTLSIsTriedUnlessTheURLSaysOtherwise(t *testing.T) {
+	for _, tc := range []struct {
+		sslmode           string
+		wantTLS           bool
+		wantPlainFallback bool
+	}{
+		{"", true, true},         // no sslmode: pgx's default, prefer
+		{"prefer", true, true},   // TLS if the server has it
+		{"require", true, false}, // TLS or nothing
+		{"disable", false, false},
+	} {
+		cfg := &Config{Username: "u", Password: "p", Host: "db", Port: 5432, Database: "d", SSLMode: tc.sslmode, MaxConns: 1}
+		pgxConfig, err := cfg.poolConfig()
+		if err != nil {
+			t.Fatalf("sslmode %q: %v", tc.sslmode, err)
+		}
+		gotTLS := pgxConfig.ConnConfig.TLSConfig != nil
+		fallsBack := len(pgxConfig.ConnConfig.Fallbacks) > 0 && pgxConfig.ConnConfig.Fallbacks[0].TLSConfig == nil
+		if gotTLS != tc.wantTLS || fallsBack != tc.wantPlainFallback {
+			t.Errorf("sslmode %q: TLS=%v plain fallback=%v, want TLS=%v plain fallback=%v", tc.sslmode, gotTLS, fallsBack, tc.wantTLS, tc.wantPlainFallback)
+		}
+	}
+}
 
 func TestNewPoolWithoutAConfigIsAnError(t *testing.T) {
 	if pool, err := NewPool(ctx(t), nil); !errors.Is(err, ErrNilConfig) || pool != nil {
@@ -67,6 +95,96 @@ func TestWithNoRetriesItTriesOnceAndDoesNotWait(t *testing.T) {
 	if time.Since(start) > 5*time.Second {
 		t.Error("it slept before giving up with MaxRetries = 0")
 	}
+}
+
+// SIGTERM during startup: a service that is waiting for its database must stop waiting as soon as it is told to, not after the interval.
+func TestCancellingTheContextStopsTheWaitBetweenAttempts(t *testing.T) {
+	logs := captureLog(t)
+	cfg := testConfig(t, fmt.Sprintf("postgres://app:pw@127.0.0.1:%d/db?sslmode=disable", closedPort(t)))
+	cfg.MaxRetries, cfg.RetryInterval = 5, 10*time.Second // a minute of waiting, if it were allowed
+
+	c, cancel := context.WithCancel(context.Background())
+	time.AfterFunc(200*time.Millisecond, cancel)
+	start := time.Now()
+	pool, err := NewPool(c, cfg)
+
+	if pool != nil || !errors.Is(err, ErrConnectionFailed) || !errors.Is(err, context.Canceled) {
+		t.Fatalf("got %v, %v; want ErrConnectionFailed wrapping context.Canceled", pool, err)
+	}
+	if elapsed := time.Since(start); elapsed > 3*time.Second {
+		t.Errorf("took %v to notice the cancellation; the interval is 10s", elapsed)
+	}
+	if !strings.Contains(err.Error(), "last error") {
+		t.Errorf("error %q does not say what the last attempt failed with", err)
+	}
+	if n := strings.Count(logs.String(), "Connection attempt"); n != 1 {
+		t.Errorf("%d retry messages, want the one before the wait that was cut short:\n%s", n, logs)
+	}
+}
+
+func TestAContextDeadlineStopsItToo(t *testing.T) {
+	captureLog(t)
+	cfg := testConfig(t, fmt.Sprintf("postgres://app:pw@127.0.0.1:%d/db?sslmode=disable", closedPort(t)))
+	cfg.MaxRetries, cfg.RetryInterval = 5, 10*time.Second
+
+	c, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	_, err := NewPool(c, cfg)
+	if !errors.Is(err, ErrConnectionFailed) || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("got %v; want ErrConnectionFailed wrapping context.DeadlineExceeded", err)
+	}
+	if time.Since(start) > 3*time.Second {
+		t.Error("the deadline was not honoured")
+	}
+}
+
+func TestAContextThatIsAlreadyCancelledReturnsAtOnce(t *testing.T) {
+	logs := captureLog(t)
+	cfg := testConfig(t, fmt.Sprintf("postgres://app:pw@127.0.0.1:%d/db?sslmode=disable", closedPort(t)))
+	cfg.MaxRetries, cfg.RetryInterval = 5, 10*time.Second
+
+	c, cancel := context.WithCancel(context.Background())
+	cancel()
+	start := time.Now()
+	_, err := NewPool(c, cfg)
+	if !errors.Is(err, context.Canceled) || time.Since(start) > 3*time.Second {
+		t.Errorf("got %v after %v", err, time.Since(start))
+	}
+	if strings.Contains(logs.String(), "Retrying") {
+		t.Errorf("it announced a retry it was not going to make:\n%s", logs)
+	}
+}
+
+// The last connection error is wrapped, not flattened, so a caller can look at it.
+func TestTheUnderlyingConnectionErrorCanBeInspected(t *testing.T) {
+	captureLog(t)
+	cfg := testConfig(t, fmt.Sprintf("postgres://app:pw@127.0.0.1:%d/db?sslmode=disable", closedPort(t)))
+	_, err := NewPool(ctx(t), cfg)
+	var connectErr *pgconn.ConnectError
+	if !errors.As(err, &connectErr) {
+		t.Errorf("no *pgconn.ConnectError in the chain: %v", err)
+	}
+}
+
+func TestANegativeMaxRetriesStillMakesOneAttempt(t *testing.T) {
+	captureLog(t)
+	cfg := testConfig(t, fmt.Sprintf("postgres://app:pw@127.0.0.1:%d/db?sslmode=disable", closedPort(t)))
+	cfg.MaxRetries = -3
+	pool, err := NewPool(ctx(t), cfg)
+	if pool != nil || !errors.Is(err, ErrConnectionFailed) || !strings.Contains(err.Error(), "after 1 attempts") {
+		t.Errorf("got %v, %v; a nil pool with a nil error would crash the caller later", pool, err)
+	}
+}
+
+func TestANegativeMaxRetriesStillConnects(t *testing.T) {
+	cfg := testConfig(t, testDatabaseURL(t))
+	cfg.MaxRetries = -1
+	pool, err := NewPool(ctx(t), cfg)
+	if err != nil || pool == nil {
+		t.Fatalf("got %v, %v", pool, err)
+	}
+	pool.Close()
 }
 
 func TestThePasswordNeverAppearsInErrorsOrLogs(t *testing.T) {
@@ -211,6 +329,49 @@ func TestHealthCheckReportsAClosedPoolAsUnhealthy(t *testing.T) {
 	}
 }
 
+func TestNewPoolConnectsThroughAnIPv6Address(t *testing.T) {
+	real := testConfig(t, testDatabaseURL(t))
+	probe, err := net.Listen("tcp", "[::1]:0")
+	if err != nil {
+		t.Skipf("no IPv6 loopback on this machine: %v", err)
+	}
+	port := probe.Addr().(*net.TCPAddr).Port
+	probe.Close()
+	listenAndForward(t, "[::1]", port, net.JoinHostPort(real.Host, strconv.Itoa(real.Port)))
+
+	cfg := testConfig(t, testDatabaseURL(t))
+	cfg.Host, cfg.Port = "::1", port
+	pool, err := NewPool(ctx(t), cfg)
+	if err != nil {
+		t.Fatalf("an IPv6 host did not connect: %v", err)
+	}
+	defer pool.Close()
+	if !pool.IsHealthy(ctx(t)) {
+		t.Error("connected, but not healthy")
+	}
+}
+
+// Leaving sslmode out must still connect to a server that has no TLS (prefer falls back), as it does with any pgx program.
+func TestAURLWithoutAnSSLModeStillConnects(t *testing.T) {
+	u, err := url.Parse(testDatabaseURL(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	q := u.Query()
+	q.Del("sslmode")
+	u.RawQuery = q.Encode()
+
+	cfg := testConfig(t, u.String())
+	if cfg.SSLMode != "" {
+		t.Fatalf("sslmode %q, want none", cfg.SSLMode)
+	}
+	pool, err := NewPool(ctx(t), cfg)
+	if err != nil {
+		t.Fatalf("no sslmode did not connect: %v", err)
+	}
+	pool.Close()
+}
+
 func TestAWrongPasswordFailsWithoutRevealingIt(t *testing.T) {
 	const wrong = "not-the-password-xyz"
 	cfg := testConfig(t, testDatabaseURL(t))
@@ -255,7 +416,7 @@ func TestNewPoolWaitsForADatabaseThatIsNotUpYet(t *testing.T) {
 		t.Fatalf("returned while nothing was listening: %v, %v", r.pool, r.err)
 	default:
 	}
-	listenAndForward(t, port, net.JoinHostPort(real.Host, strconv.Itoa(real.Port))) // ...then "the database comes up"
+	listenAndForward(t, "127.0.0.1", port, net.JoinHostPort(real.Host, strconv.Itoa(real.Port))) // ...then "the database comes up"
 
 	select {
 	case r := <-done:

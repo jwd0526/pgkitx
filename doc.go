@@ -7,9 +7,15 @@
 //
 // # Connect
 //
-// [LoadConfigFromEnv] reads DATABASE_URL, which needs a host, a port, a database name and a password, and fills in pool settings. Change
-// any of them on the returned [Config] before calling [NewPool]. NewPool connects and pings, and on failure waits [Config.RetryInterval] and
-// tries again, up to [Config.MaxRetries] times, so a service started before its database does not have to be restarted by hand.
+// [LoadConfigFromEnv] reads DATABASE_URL, which needs a host, a database name and a password (the port defaults to 5432), and fills in pool
+// settings. Change any of them on the returned [Config] before calling [NewPool]. NewPool connects and pings, and on failure waits
+// [Config.RetryInterval] and tries again, up to [Config.MaxRetries] times, so a service started before its database does not have to be
+// restarted by hand. It stops waiting when its context is cancelled, and the error then matches both [ErrConnectionFailed] and the context's.
+//
+// # TLS
+//
+// The sslmode in DATABASE_URL is passed on. Without one, pgx's default applies, which is prefer: TLS if the server offers it, with no check
+// of the server's identity. Use sslmode=verify-full for connections that cross a network you do not control.
 //
 // # Count and check
 //
@@ -20,5 +26,5 @@
 // # Limits
 //
 // Retries apply when the pool is created, not to individual queries. Config.QueryTimeout is not applied yet, so put a deadline on the
-// context you pass to each query. A DATABASE_URL must carry a port, and an IPv6 literal host is not supported; use a host name.
+// context you pass to each query. Only sslmode is read from DATABASE_URL; use the PG* environment variables for other pgx settings.
 package pgkitx

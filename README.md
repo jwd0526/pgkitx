@@ -27,7 +27,7 @@ import (
 
 func main() {
 	ctx := context.Background()
-	cfg, err := pgkitx.LoadConfigFromEnv() // DATABASE_URL=postgres://user:pass@localhost:5432/mydb
+	cfg, err := pgkitx.LoadConfigFromEnv() // DATABASE_URL=postgres://user:pass@localhost:5432/mydb?sslmode=verify-full
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -50,8 +50,8 @@ You may not need this. pgkitx embeds a `*pgxpool.Pool`, so everything pgxpool do
 `HealthCheckPeriod` checks on idle connections, and `Stat()`. What pgkitx adds is four small things:
 
 1. **It waits for the database at startup.** `pgxpool.New` returns at once and connects in the background, so a database that is not up yet shows
-   up as an error on your first query. pgkitx pings, and on failure waits and tries again, so a service started before its database does not
-   have to be restarted by hand.
+   up as an error on your first query. pgkitx pings, and on failure waits and tries again (and stops waiting when your context ends), so a
+   service started before its database does not have to be restarted by hand.
 2. **Configuration from `DATABASE_URL`**, with pool settings that have defaults you can change.
 3. **Counters** for connections, queries, failed queries and time spent, in the process and with no dependencies.
 4. **A health check** that pings, runs `SELECT 1`, and returns a struct with the pool's numbers that marshals to JSON.
@@ -105,10 +105,14 @@ OpenTelemetry or Prometheus, a pgx [`QueryTracer`](https://pkg.go.dev/github.com
 postgres://user:password@host:port/dbname?sslmode=require
 ```
 
-The URL needs a **port**, a **password** and a **database name**; the host must be a name or an IPv4 address. Special characters in the password
-must be URL-encoded (`p@ss` is `p%40ss`). Without `sslmode` in the URL it is `disable` when `ENVIRONMENT` is empty, `dev` or `development`, and
-`prefer` otherwise. Credentials are never put into the connection string pgx parses, so they do not appear in its errors; the tests check that
-neither the returned errors nor the log lines contain the password.
+The URL needs a host, a password and a database name. The port defaults to 5432, and an IPv6 host goes in brackets (`[::1]`). Special characters
+in the password must be URL-encoded (`p@ss` is `p%40ss`). Credentials are never put into the connection string pgx parses, so they do not appear
+in its errors; the tests check that neither the returned errors nor the log lines contain the password.
+
+**TLS.** pgkitx reads `sslmode` from the URL and passes it on. If the URL has none, nothing is set and pgx's own default applies, which is
+`prefer`: TLS when the server offers it, plain text when it does not, and no check of who the server is. For anything that crosses a network you
+do not control, put `sslmode=verify-full` in the URL. Only `sslmode` is read from the URL; pgx also reads the standard `PG*` environment variables
+as defaults, so a private CA goes in `PGSSLROOTCERT`.
 
 Everything else is a field on `Config`, changed after loading:
 
@@ -119,11 +123,28 @@ Everything else is a field on `Config`, changed after loading:
 | `MaxConnLifetime` | 60m | a connection is replaced after this long |
 | `MaxConnIdleTime` | 5m | an idle connection is closed after this long |
 | `ConnectTimeout` | 30s | for each new connection |
-| `MaxRetries` | 5 | retries after the first attempt, so 6 attempts in all |
+| `MaxRetries` | 5 | retries after the first attempt, so 6 attempts in all (below 0 counts as 0) |
 | `RetryInterval` | 10s | wait between attempts |
 | `QueryTimeout` | 30s | **not applied yet**: put a deadline on the context you pass to each query |
 
-You can also fill in a `Config` yourself instead of reading the environment.
+You can also fill in a `Config` yourself instead of reading the environment. `ConnectionString()` gives the address back, with the password in it
+and everything escaped, so keep it out of logs.
+
+**Startup and shutdown.** `NewPool` stops waiting between attempts as soon as the context you pass is cancelled or its deadline passes, so a
+`SIGTERM` during startup does not sit out the retry interval. The error matches both `pgkitx.ErrConnectionFailed` and the context's error, and wraps
+the last connection error, so `errors.Is` and `errors.As` work on it:
+
+```go
+func connectUntilStopped(cfg *pgkitx.Config) (*pgkitx.Pool, error) {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	pool, err := pgkitx.NewPool(ctx, cfg)
+	if errors.Is(err, context.Canceled) {
+		return nil, errors.New("stopped while waiting for the database")
+	}
+	return pool, err
+}
+```
 
 ## Health check
 
@@ -161,7 +182,8 @@ Counted: connection attempts and failures, `Query`, `QueryRow` and `Exec` (count
 
 - Retries apply when the pool is created, not to individual queries.
 - `Config.QueryTimeout` is not applied yet.
-- `DATABASE_URL` must include a port. IPv6 literal hosts (`[::1]`) do not connect; use a host name.
+- Only `sslmode` is read from `DATABASE_URL`; other parameters in it (`application_name`, `sslrootcert`, ...) are ignored. Use the `PG*`
+  environment variables for those.
 - Retry messages go to the standard `log` package. `log.SetOutput` redirects them.
 
 ## Tests

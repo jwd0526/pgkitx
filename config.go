@@ -15,6 +15,7 @@ var (
 	ErrDatabaseURLRequired  = fmt.Errorf("DATABASE_URL environment variable is required")
 	ErrInvalidDatabaseURL   = fmt.Errorf("failed to parse DATABASE_URL")
 	ErrInvalidPort          = fmt.Errorf("invalid port number")
+	ErrHostRequired         = fmt.Errorf("host is required in DATABASE_URL")
 	ErrDatabaseNameRequired = fmt.Errorf("database name is required in URL")
 	ErrPasswordRequired     = fmt.Errorf("password is required in DATABASE_URL")
 )
@@ -34,12 +35,13 @@ type Config struct {
 	QueryTimeout    time.Duration // Not applied yet: put a deadline on the context passed to each query
 	MaxRetries      int           // Maximum number of connection retry attempts
 	RetryInterval   time.Duration // Duration between retry attempts
-	SSLMode         string        // SSL mode (disable, prefer, require)
+	SSLMode         string        // Empty (the URL had no sslmode) leaves it to pgx, whose default is prefer; use verify-full in production
 }
 
 // LoadConfigFromEnv builds a Config from the DATABASE_URL environment variable (postgres://user:password@host:port/dbname?sslmode=...).
-// The URL must include a port and a password, and the host must be a name or an IPv4 address. Pool settings get defaults you can change on
-// the result. Without an sslmode in the URL, it is "disable" when ENVIRONMENT is empty, "dev" or "development", and "prefer" otherwise.
+// The URL must include a host, a database name and a password; the port defaults to 5432, and an IPv6 host goes in brackets. Pool settings
+// get defaults you can change on the result. An sslmode in the URL is kept; without one the connection uses pgx's default, prefer, which uses TLS when the server offers it but
+// does not check who it is talking to. Put sslmode=verify-full in the URL for anything that crosses a network you do not control.
 func LoadConfigFromEnv() (*Config, error) {
 	// Get database URL from environment
 	dbConnString := os.Getenv("DATABASE_URL")
@@ -53,16 +55,17 @@ func LoadConfigFromEnv() (*Config, error) {
 		return nil, fmt.Errorf("%w: %v", ErrInvalidDatabaseURL, err)
 	}
 
-	// Parse host and port from URL.Host
-	host, portStr, err := net.SplitHostPort(u.Host)
-	if err != nil {
-		return nil, fmt.Errorf("failed to split host:port: %w", err)
+	// The host (an IPv6 address comes without its brackets) and the port, which is 5432 when the URL has none
+	host := u.Hostname()
+	if host == "" {
+		return nil, ErrHostRequired
 	}
-
-	// Convert port from string to integer
-	portInt, err := strconv.Atoi(portStr)
-	if err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrInvalidPort, err)
+	portInt := 5432
+	if portStr := u.Port(); portStr != "" {
+		portInt, err = strconv.Atoi(portStr)
+		if err != nil || portInt < 1 || portInt > 65535 {
+			return nil, fmt.Errorf("%w: %q", ErrInvalidPort, portStr)
+		}
 	}
 
 	// Parse database name from URL path
@@ -78,17 +81,8 @@ func LoadConfigFromEnv() (*Config, error) {
 		return nil, ErrPasswordRequired
 	}
 
-	// Parse SSL mode from URL query parameters
+	// The sslmode is only what the URL says. Without one, pgx applies its own default (prefer), as it does everywhere else.
 	sslMode := u.Query().Get("sslmode")
-	if sslMode == "" {
-		// Set default SSL mode based on environment
-		env := strings.ToLower(os.Getenv("ENVIRONMENT"))
-		if env == "dev" || env == "development" || env == "" {
-			sslMode = "disable"
-		} else {
-			sslMode = "prefer"
-		}
-	}
 
 	// Create configuration with parsed values and reasonable defaults
 	config := Config{
@@ -111,8 +105,24 @@ func LoadConfigFromEnv() (*Config, error) {
 	return &config, nil
 }
 
-// ConnectionString returns the connection string for pgx
+// ConnectionString returns the postgres:// address for c, with the username and password in it (so keep it out of logs). Anything that needs
+// escaping is escaped, and an IPv6 host is put in brackets.
 func (c *Config) ConnectionString() string {
-	return fmt.Sprintf("postgres://%s:%s@%s:%d/%s?sslmode=%s",
-		c.Username, c.Password, c.Host, c.Port, c.Database, c.SSLMode)
+	return c.url(true)
+}
+
+// url builds the postgres:// address. NewPool leaves the credentials out, so they are never in a string pgx may put in an error or a log.
+func (c *Config) url(withCredentials bool) string {
+	u := url.URL{
+		Scheme: "postgres",
+		Host:   net.JoinHostPort(c.Host, strconv.Itoa(c.Port)), // adds the brackets an IPv6 address needs
+		Path:   "/" + c.Database,
+	}
+	if withCredentials {
+		u.User = url.UserPassword(c.Username, c.Password)
+	}
+	if c.SSLMode != "" {
+		u.RawQuery = url.Values{"sslmode": {c.SSLMode}}.Encode()
+	}
+	return u.String()
 }

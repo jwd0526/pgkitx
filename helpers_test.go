@@ -7,6 +7,7 @@ import (
 	"net"
 	"os"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 )
@@ -82,9 +83,9 @@ func captureLog(t *testing.T) *lockedBuffer {
 }
 
 // listenAndForward starts accepting on a loopback port and passes each connection to target, as a database coming up would.
-func listenAndForward(t *testing.T, port int, target string) {
+func listenAndForward(t *testing.T, host string, port int, target string) {
 	t.Helper()
-	l, err := net.Listen("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)))
+	l, err := net.Listen("tcp", net.JoinHostPort(strings.Trim(host, "[]"), strconv.Itoa(port)))
 	if err != nil {
 		t.Fatal(err)
 	}

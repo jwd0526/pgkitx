@@ -2,6 +2,34 @@
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-15
+
+### Changed (breaking)
+- A `DATABASE_URL` without `sslmode` no longer becomes `sslmode=disable`. Nothing is set, so pgx's own default, `prefer`, applies, and the
+  `ENVIRONMENT` variable is no longer read. If you relied on the old behavior, add `?sslmode=disable` to the URL. The README recommends
+  `sslmode=verify-full` for anything that crosses a network you do not control.
+
+### Fixed
+- `NewPool` stops waiting between attempts when its context is cancelled or its deadline passes. It used to sleep through the whole interval,
+  up to 50 seconds with the defaults, so a SIGTERM during startup could outlast a Kubernetes grace period. The error matches both
+  `ErrConnectionFailed` and the context's error.
+- `Config.ConnectionString()` escapes the username, password and database name. A password such as `p@ss:w/rd`, which `LoadConfigFromEnv`
+  stores decoded, used to produce an address that could not be parsed.
+- IPv6 hosts connect (`postgres://user:pw@[::1]:5432/db`). They used to be built into the address without brackets.
+- A negative `MaxRetries` returned a nil pool and a nil error. It now counts as zero retries.
+- The error from `NewPool` wraps the last connection error with `%w`, so `errors.Is` and `errors.As` can reach it.
+
+### Added
+- The port in `DATABASE_URL` is optional and defaults to 5432.
+- `ErrHostRequired`, for a URL with no host. Ports outside 1 to 65535 return `ErrInvalidPort`.
+
+### Known issues (documented, not changed)
+- `Config.QueryTimeout` has a default but is not applied to queries.
+- Only `sslmode` is read from `DATABASE_URL`; other parameters in it are ignored.
+- Retries apply only when the pool is created.
+
+## [0.1.1] - 2026-12-15
+
 ### Added
 - MIT license.
 - Tests for the configuration, the counters, the retry loop, query and health-check counting, and that the password never appears in errors or
