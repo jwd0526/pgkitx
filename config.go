@@ -31,13 +31,15 @@ type Config struct {
 	MaxConnLifetime time.Duration // Maximum lifetime of a single connection
 	MaxConnIdleTime time.Duration // Maximum idle time before connection closure
 	ConnectTimeout  time.Duration // Timeout for establishing connections
-	QueryTimeout    time.Duration // Timeout for individual queries
+	QueryTimeout    time.Duration // Not applied yet: put a deadline on the context passed to each query
 	MaxRetries      int           // Maximum number of connection retry attempts
 	RetryInterval   time.Duration // Duration between retry attempts
 	SSLMode         string        // SSL mode (disable, prefer, require)
 }
 
-// LoadConfigFromEnv loads database configuration from environment variables
+// LoadConfigFromEnv builds a Config from the DATABASE_URL environment variable (postgres://user:password@host:port/dbname?sslmode=...).
+// The URL must include a port and a password, and the host must be a name or an IPv4 address. Pool settings get defaults you can change on
+// the result. Without an sslmode in the URL, it is "disable" when ENVIRONMENT is empty, "dev" or "development", and "prefer" otherwise.
 func LoadConfigFromEnv() (*Config, error) {
 	// Get database URL from environment
 	dbConnString := os.Getenv("DATABASE_URL")
