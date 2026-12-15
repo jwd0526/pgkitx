@@ -10,6 +10,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 func ctx(t *testing.T) context.Context {
@@ -93,6 +95,96 @@ func TestWithNoRetriesItTriesOnceAndDoesNotWait(t *testing.T) {
 	if time.Since(start) > 5*time.Second {
 		t.Error("it slept before giving up with MaxRetries = 0")
 	}
+}
+
+// SIGTERM during startup: a service that is waiting for its database must stop waiting as soon as it is told to, not after the interval.
+func TestCancellingTheContextStopsTheWaitBetweenAttempts(t *testing.T) {
+	logs := captureLog(t)
+	cfg := testConfig(t, fmt.Sprintf("postgres://app:pw@127.0.0.1:%d/db?sslmode=disable", closedPort(t)))
+	cfg.MaxRetries, cfg.RetryInterval = 5, 10*time.Second // a minute of waiting, if it were allowed
+
+	c, cancel := context.WithCancel(context.Background())
+	time.AfterFunc(200*time.Millisecond, cancel)
+	start := time.Now()
+	pool, err := NewPool(c, cfg)
+
+	if pool != nil || !errors.Is(err, ErrConnectionFailed) || !errors.Is(err, context.Canceled) {
+		t.Fatalf("got %v, %v; want ErrConnectionFailed wrapping context.Canceled", pool, err)
+	}
+	if elapsed := time.Since(start); elapsed > 3*time.Second {
+		t.Errorf("took %v to notice the cancellation; the interval is 10s", elapsed)
+	}
+	if !strings.Contains(err.Error(), "last error") {
+		t.Errorf("error %q does not say what the last attempt failed with", err)
+	}
+	if n := strings.Count(logs.String(), "Connection attempt"); n != 1 {
+		t.Errorf("%d retry messages, want the one before the wait that was cut short:\n%s", n, logs)
+	}
+}
+
+func TestAContextDeadlineStopsItToo(t *testing.T) {
+	captureLog(t)
+	cfg := testConfig(t, fmt.Sprintf("postgres://app:pw@127.0.0.1:%d/db?sslmode=disable", closedPort(t)))
+	cfg.MaxRetries, cfg.RetryInterval = 5, 10*time.Second
+
+	c, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	_, err := NewPool(c, cfg)
+	if !errors.Is(err, ErrConnectionFailed) || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("got %v; want ErrConnectionFailed wrapping context.DeadlineExceeded", err)
+	}
+	if time.Since(start) > 3*time.Second {
+		t.Error("the deadline was not honoured")
+	}
+}
+
+func TestAContextThatIsAlreadyCancelledReturnsAtOnce(t *testing.T) {
+	logs := captureLog(t)
+	cfg := testConfig(t, fmt.Sprintf("postgres://app:pw@127.0.0.1:%d/db?sslmode=disable", closedPort(t)))
+	cfg.MaxRetries, cfg.RetryInterval = 5, 10*time.Second
+
+	c, cancel := context.WithCancel(context.Background())
+	cancel()
+	start := time.Now()
+	_, err := NewPool(c, cfg)
+	if !errors.Is(err, context.Canceled) || time.Since(start) > 3*time.Second {
+		t.Errorf("got %v after %v", err, time.Since(start))
+	}
+	if strings.Contains(logs.String(), "Retrying") {
+		t.Errorf("it announced a retry it was not going to make:\n%s", logs)
+	}
+}
+
+// The last connection error is wrapped, not flattened, so a caller can look at it.
+func TestTheUnderlyingConnectionErrorCanBeInspected(t *testing.T) {
+	captureLog(t)
+	cfg := testConfig(t, fmt.Sprintf("postgres://app:pw@127.0.0.1:%d/db?sslmode=disable", closedPort(t)))
+	_, err := NewPool(ctx(t), cfg)
+	var connectErr *pgconn.ConnectError
+	if !errors.As(err, &connectErr) {
+		t.Errorf("no *pgconn.ConnectError in the chain: %v", err)
+	}
+}
+
+func TestANegativeMaxRetriesStillMakesOneAttempt(t *testing.T) {
+	captureLog(t)
+	cfg := testConfig(t, fmt.Sprintf("postgres://app:pw@127.0.0.1:%d/db?sslmode=disable", closedPort(t)))
+	cfg.MaxRetries = -3
+	pool, err := NewPool(ctx(t), cfg)
+	if pool != nil || !errors.Is(err, ErrConnectionFailed) || !strings.Contains(err.Error(), "after 1 attempts") {
+		t.Errorf("got %v, %v; a nil pool with a nil error would crash the caller later", pool, err)
+	}
+}
+
+func TestANegativeMaxRetriesStillConnects(t *testing.T) {
+	cfg := testConfig(t, testDatabaseURL(t))
+	cfg.MaxRetries = -1
+	pool, err := NewPool(ctx(t), cfg)
+	if err != nil || pool == nil {
+		t.Fatalf("got %v, %v", pool, err)
+	}
+	pool.Close()
 }
 
 func TestThePasswordNeverAppearsInErrorsOrLogs(t *testing.T) {
